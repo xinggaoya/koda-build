@@ -9,15 +9,40 @@ Koda（私有源码仓库 `xinggaoya/koda`）的公开编译发布仓库。
 
 ## 需要配置
 
-Variables:
-- `KODA_SOURCE_REPO`（可选，默认 `xinggaoya/koda`）
+在 `xinggaoya/koda-build`（本仓库）：
 
-Secrets:
-- `KODA_SOURCE_TOKEN`：可只读检出私有源码仓库的 GitHub Token
+- Secret `KODA_SOURCE_TOKEN`：可只读检出私有源码仓库 `xinggaoya/koda` 的 GitHub Token。
+- Variable `KODA_SOURCE_REPO`（可选，默认 `xinggaoya/koda`）。
 
-## 发布产物
+在 `xinggaoya/koda`（私有源码仓库）：
 
-- `Koda-<version>-win-x64.exe`（Windows NSIS 安装包）
-- `latest.yml`、`Koda-<version>-win-x64.exe.blockmap`（electron-updater 自动更新元数据）
-- `Windows-Bash-Sources.tar`（Windows Bash 运行时对应源码）
-- `SHA256SUMS.txt`
+- Secret `KODA_BUILD_TOKEN`：对 `xinggaoya/koda-build` 有 `contents: write` 权限、可派发 `repository_dispatch` 的 GitHub Token。
+- Variable `KODA_BUILD_REPO`（可选，默认 `xinggaoya/koda-build`）。
+
+配置示例（在本机已登录 `gh` 的情况下）：
+
+```bash
+gh auth token | gh secret set KODA_SOURCE_TOKEN --repo xinggaoya/koda-build
+
+gh auth token | gh secret set KODA_BUILD_TOKEN --repo xinggaoya/koda
+
+gh variable set KODA_SOURCE_REPO --body xinggaoya/koda --repo xinggaoya/koda-build
+```
+
+## 发布流程
+
+1. 给源码仓库打 tag 并推送：
+
+   ```bash
+   git tag v0.1.1
+   git push origin v0.1.1
+   ```
+
+2. `xinggaoya/koda` 的 `Release on tag` 工作流派发 `repository_dispatch` 到本仓库。
+3. 本仓库的 `Release` 工作流检出 `v0.1.1`，把桌面端版本号写为 `0.1.1`，构建并发布：
+   - `Koda-<version>-win-x64.exe`（Windows NSIS 安装包）
+   - `latest.yml`、`Koda-<version>-win-x64.exe.blockmap`（electron-updater 自动更新元数据）
+   - `Windows-Bash-Sources.tar`（Windows Bash 运行时对应源码）
+   - `SHA256SUMS.txt`
+
+也可以在 Actions 页面手动运行 `Release`（`workflow_dispatch`），填写 `version`（如 `0.1.1`）与 `ref`（如 `v0.1.1`），或使用 `dry_run` 只做检查。

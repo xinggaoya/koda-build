@@ -111,6 +111,7 @@ jobs:
   build-windows:
     name: Build Windows installer
     needs: prepare
+    if: ${{ !inputs.dry_run }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
