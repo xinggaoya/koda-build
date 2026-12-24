@@ -148,7 +148,7 @@ jobs:
           KIMI_DESKTOP_AZURE_TRUSTED_SIGNING: 'false'
           KIMI_DESKTOP_NOTARIZE: 'false'
           KODA_DESKTOP_UPDATE_URL: https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download
-        run: pnpm --filter kimi-code-app run dist --publish never
+        run: pnpm --filter kimi-code-app run dist -- --publish never
 
       - name: Bundle Windows Bash sources
         run: node apps/desktop/scripts/prepare-windows-bash.mjs --bundle-sources apps/desktop/dist-app
