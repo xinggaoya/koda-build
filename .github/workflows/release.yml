@@ -1,0 +1,219 @@
+name: Release
+
+# 把私有源码仓库编译成 Windows 桌面端安装包，并发布到本仓库的 GitHub Releases。
+# 触发：源码仓库打 tag 后 repository_dispatch(event_type=release)，或推送本仓库 tag，或手动 workflow_dispatch。
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要发布的版本（X.Y.Z 或 X.Y.Z-suffix）；留空则用 ref 里的 tag'
+        required: false
+        default: ''
+      ref:
+        description: '源码仓库里的 tag（如 v0.1.1）；留空则用版本号拼出来'
+        required: false
+        default: ''
+      dry_run:
+        description: '只做检查，不编译、不发布'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.client_payload.ref || inputs.ref || inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # 构建期从 GitHub 下载的工具链全部走 gh-proxy.com
+  ELECTRON_MIRROR: https://gh-proxy.com/https://github.com/electron/electron/releases/download/
+  ELECTRON_BUILDER_BINARIES_MIRROR: https://gh-proxy.com/https://github.com/electron-userland/electron-builder-binaries/releases/download/
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PAYLOAD_REF: ${{ github.event.client_payload.ref }}
+          PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ref=""
+          version=""
+          case "$EVENT_NAME" in
+            repository_dispatch)
+              ref="$PAYLOAD_REF"
+              version="$PAYLOAD_VERSION"
+              ;;
+            workflow_dispatch)
+              ref="$INPUT_REF"
+              version="$INPUT_VERSION"
+              ;;
+            push)
+              ref="$PUSH_TAG"
+              ;;
+          esac
+          if [ -z "$version" ] && [ -n "$ref" ]; then version="${ref#v}"; fi
+          if [ -z "$ref" ] && [ -n "$version" ]; then ref="v$version"; fi
+          if [ -z "$version" ]; then
+            echo "::error::No version to release: pass version/ref or push a tag"
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version $version is not X.Y.Z or X.Y.Z-suffix"
+            exit 1
+          fi
+          if ! [[ "$ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Ref $ref is not vX.Y.Z or vX.Y.Z-suffix"
+            exit 1
+          fi
+          if [ "${ref#v}" != "$version" ]; then
+            echo "::error::Ref $ref and version $version disagree"
+            exit 1
+          fi
+          if [ -z "${{ secrets.KODA_SOURCE_TOKEN }}" ]; then
+            echo "::error::Missing secret KODA_SOURCE_TOKEN (read access to the private source repository)"
+            exit 1
+          fi
+          if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Koda $version"
+            echo "- Source: \`${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}\` @ \`$ref\`"
+            echo "- Pre-release: \`$prerelease\`"
+            echo "- Update feed: \`https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-windows:
+    name: Build Windows installer
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.KODA_SOURCE_TOKEN }}
+          fetch-depth: 1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stamp desktop version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e 'const fs=require("node:fs");const p="apps/desktop/package.json";const pkg=JSON.parse(fs.readFileSync(p,"utf8"));pkg.version=process.env.VERSION;fs.writeFileSync(p,JSON.stringify(pkg,null,2)+"\n");'
+          node -e 'console.log("desktop version:",require("./apps/desktop/package.json").version)'
+
+      - name: Build installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          KIMI_DESKTOP_AZURE_TRUSTED_SIGNING: 'false'
+          KIMI_DESKTOP_NOTARIZE: 'false'
+          KODA_DESKTOP_UPDATE_URL: https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download
+        run: pnpm --filter kimi-code-app run dist --publish never
+
+      - name: Bundle Windows Bash sources
+        run: node apps/desktop/scripts/prepare-windows-bash.mjs --bundle-sources apps/desktop/dist-app
+
+      - name: Verify artifacts
+        run: |
+          ls -la apps/desktop/dist-app
+          test -f apps/desktop/dist-app/latest.yml
+          ls apps/desktop/dist-app/*.exe
+          cat apps/desktop/dist-app/latest.yml
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: koda-windows-x64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            apps/desktop/dist-app/*.exe
+            apps/desktop/dist-app/latest.yml
+            apps/desktop/dist-app/*.blockmap
+            apps/desktop/dist-app/Windows-Bash-Sources.tar
+
+  publish:
+    name: Publish GitHub release
+    needs: [prepare, build-windows]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v8
+        with:
+          name: koda-windows-x64
+          path: release-assets
+
+      - name: Checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REF: ${{ needs.prepare.outputs.ref }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes="$(mktemp)"
+          {
+            echo "Koda Desktop ${VERSION}（Windows x64）"
+            echo ""
+            echo "- 源码：\`xinggaoya/koda\` @ \`${REF}\`"
+            echo "- 自动更新源：\`https://gh-proxy.com/https://github.com/${GH_REPO}/releases/latest/download\`"
+          } > "$notes"
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber --repo "$GH_REPO"
+          else
+            prerelease_flag=()
+            if [ "$PRERELEASE" = "true" ]; then prerelease_flag=(--prerelease); fi
+            gh release create "$tag" release-assets/* --repo "$GH_REPO" --title "Koda ${VERSION}" --notes-file "$notes" "${prerelease_flag[@]}"
+          fi
