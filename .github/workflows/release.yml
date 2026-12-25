@@ -1,6 +1,8 @@
 name: Release
 
-# 把私有源码仓库编译成 Windows 桌面端安装包，并发布到本仓库的 GitHub Releases。
+# 把私有源码仓库编译成多平台桌面端安装包，并发布到本仓库的 GitHub Releases。
+# 平台：Windows x64（NSIS）、macOS arm64 / x64（dmg + zip）、Linux x64（AppImage / deb / rpm）。
+# 自动更新元数据：Windows latest.yml、macOS latest-mac.yml（需签名，见下）、Linux latest-linux.yml。
 # 触发：源码仓库打 tag 后 repository_dispatch(event_type=release)，或推送本仓库 tag，或手动 workflow_dispatch。
 on:
   push:
@@ -34,6 +36,7 @@ env:
   # 构建期从 GitHub 下载的工具链全部走 gh-proxy.com
   ELECTRON_MIRROR: https://gh-proxy.com/https://github.com/electron/electron/releases/download/
   ELECTRON_BUILDER_BINARIES_MIRROR: https://gh-proxy.com/https://github.com/electron-userland/electron-builder-binaries/releases/download/
+  KODA_DESKTOP_UPDATE_URL: https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download
 
 defaults:
   run:
@@ -48,6 +51,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       ref: ${{ steps.meta.outputs.ref }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      sign_macos: ${{ steps.meta.outputs.sign_macos }}
     steps:
       - name: Resolve version
         id: meta
@@ -58,6 +62,11 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
           INPUT_VERSION: ${{ inputs.version }}
           PUSH_TAG: ${{ github.ref_name }}
+          HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
+          HAS_APPLE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_NOTARIZATION_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 != '' }}
+          HAS_APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID != '' }}
+          HAS_APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID != '' }}
         run: |
           set -euo pipefail
           ref=""
@@ -97,23 +106,57 @@ jobs:
             echo "::error::Missing secret KODA_SOURCE_TOKEN (read access to the private source repository)"
             exit 1
           fi
+          # macOS 签名+公证需要全部 5 个 Apple secrets；缺任何一个都按未签名构建处理。
+          sign_macos=false
+          if [ "$HAS_APPLE_CERTIFICATE" = "true" ] && [ "$HAS_APPLE_PASSWORD" = "true" ] \
+            && [ "$HAS_APPLE_NOTARIZATION_KEY" = "true" ] && [ "$HAS_APPLE_NOTARIZATION_KEY_ID" = "true" ] \
+            && [ "$HAS_APPLE_NOTARIZATION_ISSUER_ID" = "true" ]; then
+            sign_macos=true
+          elif [ "$HAS_APPLE_CERTIFICATE" = "true" ] || [ "$HAS_APPLE_PASSWORD" = "true" ] \
+            || [ "$HAS_APPLE_NOTARIZATION_KEY" = "true" ] || [ "$HAS_APPLE_NOTARIZATION_KEY_ID" = "true" ] \
+            || [ "$HAS_APPLE_NOTARIZATION_ISSUER_ID" = "true" ]; then
+            echo "::warning::Incomplete Apple signing secrets (need APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD, APPLE_NOTARIZATION_KEY_P8, APPLE_NOTARIZATION_KEY_ID, APPLE_NOTARIZATION_ISSUER_ID); building macOS with ad-hoc signature and without auto-update metadata"
+          fi
           if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "sign_macos=$sign_macos" >> "$GITHUB_OUTPUT"
           {
             echo "### Koda $version"
             echo "- Source: \`${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}\` @ \`$ref\`"
             echo "- Pre-release: \`$prerelease\`"
-            echo "- Update feed: \`https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download\`"
+            echo "- macOS signed/notarized: \`$sign_macos\`"
+            echo "- Update feeds: \`latest.yml\` (Windows), \`latest-mac.yml\` (macOS, signed builds only), \`latest-linux.yml\` (Linux)"
+            echo "- Update feed base: \`${KODA_DESKTOP_UPDATE_URL}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  build-windows:
-    name: Build Windows installer
+  build:
+    name: Build ${{ matrix.target }}
     needs: prepare
     if: ${{ !inputs.dry_run }}
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            platform: mac
+            arch: arm64
+          - target: macos-x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+          - target: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+          - target: linux-x64
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
@@ -143,53 +186,186 @@ jobs:
           node -e 'const fs=require("node:fs");const p="apps/desktop/package.json";const pkg=JSON.parse(fs.readFileSync(p,"utf8"));pkg.version=process.env.VERSION;fs.writeFileSync(p,JSON.stringify(pkg,null,2)+"\n");'
           node -e 'console.log("desktop version:",require("./apps/desktop/package.json").version)'
 
+      - name: Configure macOS signing
+        if: runner.os == 'macOS' && needs.prepare.outputs.sign_macos == 'true'
+        env:
+          DESKTOP_SIGN_MACOS: 'true'
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARIZATION_KEY_P8: ${{ secrets.APPLE_NOTARIZATION_KEY_P8 }}
+          APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+          APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          source apps/desktop/scripts/ci/macos-sign-setup.sh
+          {
+            echo "CSC_NAME=$CSC_NAME"
+            echo "CSC_KEYCHAIN=$CSC_KEYCHAIN"
+            echo "APPLE_API_KEY=$APPLE_API_KEY"
+            echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+          } >> "$GITHUB_ENV"
+
       - name: Build installer
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          KIMI_DESKTOP_AZURE_TRUSTED_SIGNING: 'false'
-          KIMI_DESKTOP_NOTARIZE: 'false'
-          KODA_DESKTOP_UPDATE_URL: https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/latest/download
-        run: pnpm --filter koda-desktop run dist --publish never
-
-      - name: Bundle Windows Bash sources
-        run: node apps/desktop/scripts/prepare-windows-bash.mjs --bundle-sources apps/desktop/dist-app
-
-      - name: Verify artifacts
+          # macos-15 runner 仅 7 GB 内存，Node 24 默认 V8 堆上限约 2 GB，
+          # vite build 打 renderer 峰值踩线会 OOM（exit 134），macOS 打包提到 4 GB。
+          NODE_OPTIONS: ${{ runner.os == 'macOS' && '--max-old-space-size=4096' || '' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ runner.os == 'macOS' && needs.prepare.outputs.sign_macos == 'true' && 'true' || 'false' }}
+          KODA_DESKTOP_NOTARIZE: ${{ runner.os == 'macOS' && needs.prepare.outputs.sign_macos == 'true' && 'true' || 'false' }}
+          KODA_DESKTOP_AZURE_TRUSTED_SIGNING: 'false'
+          MAC_ADHOC: ${{ runner.os == 'macOS' && needs.prepare.outputs.sign_macos != 'true' && 'true' || 'false' }}
         run: |
+          set -euo pipefail
+          args=(--publish never)
+          # 未配置 Apple 签名 secrets 时显式做 ad-hoc 签名（arm64 应用必须有签名才能启动）。
+          if [ "$MAC_ADHOC" = "true" ]; then
+            args+=(-c.mac.identity=-)
+          fi
+          echo "electron-builder args: ${args[*]}"
+          pnpm --filter koda-desktop run dist "${args[@]}"
+
+      - name: Verify Windows artifacts
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          node apps/desktop/scripts/prepare-windows-bash.mjs --bundle-sources apps/desktop/dist-app
           ls -la apps/desktop/dist-app
           test -f apps/desktop/dist-app/latest.yml
           ls apps/desktop/dist-app/*.exe
+          test -f apps/desktop/dist-app/Windows-Bash-Sources.tar
           cat apps/desktop/dist-app/latest.yml
+
+      - name: Verify Linux artifacts
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ls -la apps/desktop/dist-app
+          test -f apps/desktop/dist-app/latest-linux.yml
+          compgen -G 'apps/desktop/dist-app/*.AppImage' >/dev/null
+          compgen -G 'apps/desktop/dist-app/*.deb' >/dev/null
+          compgen -G 'apps/desktop/dist-app/*.rpm' >/dev/null
+          cat apps/desktop/dist-app/latest-linux.yml
+
+      - name: Verify macOS artifacts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la apps/desktop/dist-app
+          if [ "${{ needs.prepare.outputs.sign_macos }}" = "true" ]; then
+            bash scripts/verify-macos-installers.sh apps/desktop/dist-app
+          else
+            test "$(ls apps/desktop/dist-app/*.dmg | wc -l | tr -d ' ')" = "1"
+            test "$(ls apps/desktop/dist-app/*.zip | wc -l | tr -d ' ')" = "1"
+            test -f apps/desktop/dist-app/latest-mac.yml
+            app="$(find apps/desktop/dist-app -maxdepth 2 -name '*.app' -type d | head -1)"
+            codesign --verify --deep --strict "$app"
+            codesign -dv --verbose=2 "$app" 2>&1 | sed -n '1,12p'
+          fi
+          cat apps/desktop/dist-app/latest-mac.yml
+
+      - name: Set macOS update minimum system version
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # latest-mac.yml 里的 minimumSystemVersion 与 os.release()（Darwin 内核版本）
+          # 比较：macOS 13.0.0 对应 Darwin 22.0.0，脚本内维护这一映射。
+          node scripts/set-mac-update-minimum-system-version.mjs apps/desktop/dist-app
+          cat apps/desktop/dist-app/latest-mac.yml
+
+      - name: Rename macOS update metadata per arch
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/desktop/dist-app
+          shopt -s nullglob
+          manifests=(*-mac.yml)
+          test "${#manifests[@]}" -ge 1
+          for manifest in "${manifests[@]}"; do
+            channel="${manifest%-mac.yml}"
+            mv "$manifest" "${channel}-mac-${{ matrix.arch }}.yml"
+          done
+          ls -la ./*-mac-*.yml
+
+      - name: Cleanup macOS keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: bash apps/desktop/scripts/ci/macos-sign-cleanup.sh
 
       - name: Upload release bundle
         uses: actions/upload-artifact@v7
         with:
-          name: koda-windows-x64
+          name: koda-${{ matrix.target }}
           retention-days: 7
           if-no-files-found: error
           path: |
+            apps/desktop/dist-app/*.dmg
+            apps/desktop/dist-app/*.zip
             apps/desktop/dist-app/*.exe
-            apps/desktop/dist-app/latest.yml
+            apps/desktop/dist-app/*.AppImage
+            apps/desktop/dist-app/*.deb
+            apps/desktop/dist-app/*.rpm
+            apps/desktop/dist-app/*.yml
             apps/desktop/dist-app/*.blockmap
             apps/desktop/dist-app/Windows-Bash-Sources.tar
 
   publish:
     name: Publish GitHub release
-    needs: [prepare, build-windows]
+    needs: [prepare, build]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Checkout source (update metadata tools)
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.KODA_SOURCE_TOKEN }}
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
       - name: Download installers
         uses: actions/download-artifact@v8
         with:
-          name: koda-windows-x64
+          pattern: koda-*
+          merge-multiple: true
           path: release-assets
+
+      - name: Merge macOS updater metadata
+        run: node scripts/merge-mac-update-yml.mjs release-assets
+
+      - name: Verify update feeds
+        env:
+          SIGN_MACOS: ${{ needs.prepare.outputs.sign_macos }}
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          test -f release-assets/latest.yml
+          test -f release-assets/latest-linux.yml
+          if [ "$SIGN_MACOS" = "true" ]; then
+            test -f release-assets/latest-mac.yml
+            cat release-assets/latest-mac.yml
+          else
+            # 未签名/未公证的 macOS 构建无法通过 Squirrel.Mac 的签名校验，
+            # 不发布更新元数据，避免客户端下载更新后在安装阶段失败。
+            rm -f release-assets/latest-mac.yml release-assets/*-mac-*.yml
+            echo "macOS signing secrets not configured: skipping latest-mac.yml (in-app auto-update disabled on macOS)"
+          fi
+          cat release-assets/latest-linux.yml
 
       - name: Checksums
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -198,18 +374,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SOURCE_REPO: ${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}
           VERSION: ${{ needs.prepare.outputs.version }}
           REF: ${{ needs.prepare.outputs.ref }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          SIGN_MACOS: ${{ needs.prepare.outputs.sign_macos }}
         run: |
           set -euo pipefail
           tag="v${VERSION}"
           notes="$(mktemp)"
           {
-            echo "Koda Desktop ${VERSION}（Windows x64）"
+            echo "Koda Desktop ${VERSION}"
             echo ""
-            echo "- 源码：\`xinggaoya/koda\` @ \`${REF}\`"
-            echo "- 自动更新源：\`https://gh-proxy.com/https://github.com/${GH_REPO}/releases/latest/download\`"
+            echo "- 源码：\`${SOURCE_REPO}\` @ \`${REF}\`"
+            echo "- 平台：Windows x64（NSIS）· macOS arm64 / x64（dmg + zip）· Linux x64（AppImage / deb / rpm）"
+            echo "- 自动更新源：\`${KODA_DESKTOP_UPDATE_URL}\`"
+            if [ "$SIGN_MACOS" = "true" ]; then
+              echo "- macOS 自动更新：已启用（Developer ID 签名 + 公证）"
+            else
+              echo "- macOS 自动更新：未启用（未配置 Apple 签名 secrets，安装包为 ad-hoc 签名，需手动更新）"
+            fi
           } > "$notes"
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$tag" release-assets/* --clobber --repo "$GH_REPO"
