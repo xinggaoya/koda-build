@@ -51,8 +51,8 @@ gh variable set KODA_SOURCE_REPO --body xinggaoya/koda --repo xinggaoya/koda-bui
 2. `xinggaoya/koda` 的 `Release on tag` 工作流派发 `repository_dispatch` 到本仓库。
 3. 本仓库的 `Release` 工作流检出 `v0.1.1`，把桌面端版本号写为 `0.1.1`，在 4 个 runner 上并行构建（macOS arm64、macOS x64、Windows x64、Linux x64），汇总后发布：
    - Windows：`Koda-<version>-win-x64.exe`、`latest.yml`、`Koda-<version>-win-x64.exe.blockmap`、`Windows-Bash-Sources.tar`
-   - macOS：`Koda-<version>-mac-arm64.dmg` / `.zip`、`Koda-<version>-mac-x64.dmg` / `.zip`（以及 `.zip.blockmap`）；已配置 Apple 签名时还有合并后的 `latest-mac.yml`
-   - Linux：`Koda-<version>-linux-x64.AppImage`、`Koda-<version>-linux-x64.deb`、`Koda-<version>-linux-x64.rpm`、`latest-linux.yml`
+   - macOS：`Koda-<version>-mac-arm64.dmg` / `.zip`、`Koda-<version>-mac-x64.dmg` / `.zip`（以及 `.dmg.blockmap` / `.zip.blockmap`）；已配置 Apple 签名时还有合并后的 `latest-mac.yml`
+   - Linux：`Koda-<version>-linux-x86_64.AppImage`、`Koda-<version>-linux-amd64.deb`、`Koda-<version>-linux-x86_64.rpm`、`latest-linux.yml`
    - `SHA256SUMS.txt`
 
 也可以在 Actions 页面手动运行 `Release`（`workflow_dispatch`），填写 `version`（如 `0.1.1`）与 `ref`（如 `v0.1.1`），或使用 `dry_run` 只做检查。
