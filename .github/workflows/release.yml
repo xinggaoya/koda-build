@@ -127,7 +127,7 @@ jobs:
             echo "- Source: \`${{ vars.KODA_SOURCE_REPO || 'xinggaoya/koda' }}\` @ \`$ref\`"
             echo "- Pre-release: \`$prerelease\`"
             echo "- macOS signed/notarized: \`$sign_macos\`"
-            echo "- Update feeds: \`latest.yml\` (Windows), \`latest-mac.yml\` (macOS, signed builds only), \`latest-linux.yml\` (Linux)"
+            echo "- Update feeds: \`latest.yml\` (Windows); macOS / Linux builds are temporarily disabled"
             echo "- Update feed base: \`${KODA_DESKTOP_UPDATE_URL}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -141,22 +141,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: macos-arm64
-            os: macos-15
-            platform: mac
-            arch: arm64
-          - target: macos-x64
-            os: macos-15-intel
-            platform: mac
-            arch: x64
+          # macOS / Linux 暂时停用（macOS runner 排队过久，现阶段只需要 Windows）。
+          # 恢复多平台发布时取消下面这些条目的注释即可：
+          # - target: macos-arm64
+          #   os: macos-15
+          #   platform: mac
+          #   arch: arm64
+          # - target: macos-x64
+          #   os: macos-15-intel
+          #   platform: mac
+          #   arch: x64
           - target: windows-x64
             os: windows-latest
             platform: win
             arch: x64
-          - target: linux-x64
-            os: ubuntu-24.04
-            platform: linux
-            arch: x64
+          # - target: linux-x64
+          #   os: ubuntu-24.04
+          #   platform: linux
+          #   arch: x64
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
@@ -351,7 +353,7 @@ jobs:
           set -euo pipefail
           ls -la release-assets
           test -f release-assets/latest.yml
-          test -f release-assets/latest-linux.yml
+          if [ -f release-assets/latest-linux.yml ]; then cat release-assets/latest-linux.yml; fi
           if [ "$SIGN_MACOS" = "true" ]; then
             test -f release-assets/latest-mac.yml
             cat release-assets/latest-mac.yml
@@ -361,7 +363,6 @@ jobs:
             rm -f release-assets/latest-mac.yml release-assets/*-mac-*.yml
             echo "macOS signing secrets not configured: skipping latest-mac.yml (in-app auto-update disabled on macOS)"
           fi
-          cat release-assets/latest-linux.yml
 
       - name: Checksums
         run: |
@@ -387,12 +388,12 @@ jobs:
             echo "Koda Desktop ${VERSION}"
             echo ""
             echo "- 源码：\`${SOURCE_REPO}\` @ \`${REF}\`"
-            echo "- 平台：Windows x64（NSIS）· macOS arm64 / x64（dmg + zip）· Linux x64（AppImage / deb / rpm）"
+            echo "- 平台：Windows x64（NSIS）；macOS / Linux 构建暂时停用"
             echo "- 自动更新源：\`${KODA_DESKTOP_UPDATE_URL}\`"
             if [ "$SIGN_MACOS" = "true" ]; then
               echo "- macOS 自动更新：已启用（Developer ID 签名 + 公证）"
             else
-              echo "- macOS 自动更新：未启用（未配置 Apple 签名 secrets，安装包为 ad-hoc 签名，需手动更新）"
+              echo "- macOS / Linux：本轮未构建（暂时停用，后续需要再开放）"
             fi
           } > "$notes"
           if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
